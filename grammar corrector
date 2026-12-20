@@ -1,0 +1,390 @@
+/*
+ * grammar_fixer.c  -  A small rule-based grammar corrector.
+ *
+ * Reads a paragraph from standard input (finish with an empty line or Ctrl+D)
+ * and prints a corrected version. It fixes:
+ *
+ *   - extra spaces / line breaks, spaces before punctuation, missing space after it
+ *   - lowercase "i", "i'm", "i'll", ...                  ->  "I", "I'm", "I'll"
+ *   - missing apostrophes (dont, cant, youre, ...)       ->  don't, can't, you're
+ *   - common misspellings (teh, recieve, alot, ...)
+ *   - repeated words ("the the")
+ *   - "a" vs "an"  ("a apple" -> "an apple")
+ *   - "could of / should of / would of"                  ->  "could have" ...
+ *   - simple subject-verb agreement ("they was", "she have", "he don't", "I is")
+ *   - capital letter at the start of every sentence
+ *   - missing full stop at the end of the paragraph
+ *
+ * NOTE: This is rule-based, not a full grammar engine. It handles the common
+ * mistakes above and will not catch everything.
+ *
+ * Build:  gcc -Wall -Wextra -o grammar_fixer grammar_fixer.c
+ * Run:    ./grammar_fixer
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#define MAX_TEXT 16384
+#define MAX_WORD 64
+
+typedef struct { char *s; int isword; } Tok;
+typedef struct { const char *wrong, *right; } Fix;
+
+static int g_fixes = 0;   /* number of corrections made */
+
+static const Fix FIXES[] = {
+    /* missing apostrophes */
+    {"dont", "don't"},       {"doesnt", "doesn't"},   {"didnt", "didn't"},
+    {"cant", "can't"},       {"wont", "won't"},       {"isnt", "isn't"},
+    {"arent", "aren't"},     {"wasnt", "wasn't"},     {"werent", "weren't"},
+    {"havent", "haven't"},   {"hasnt", "hasn't"},     {"hadnt", "hadn't"},
+    {"couldnt", "couldn't"}, {"wouldnt", "wouldn't"}, {"shouldnt", "shouldn't"},
+    {"im", "I'm"},           {"ive", "I've"},         {"youre", "you're"},
+    {"theyre", "they're"},   {"thats", "that's"},     {"whats", "what's"},
+    {"youve", "you've"},     {"theyve", "they've"},   {"weve", "we've"},
+    /* common misspellings */
+    {"teh", "the"},          {"recieve", "receive"},  {"seperate", "separate"},
+    {"definately", "definitely"}, {"occured", "occurred"}, {"untill", "until"},
+    {"wich", "which"},       {"alot", "a lot"},       {"becuase", "because"},
+    {"beleive", "believe"},  {"freind", "friend"},    {"goverment", "government"},
+    {"tommorow", "tomorrow"},{"wierd", "weird"},      {"adress", "address"},
+    {"accomodate", "accommodate"}, {"existance", "existence"},
+    {"thier", "their"},      {"noticable", "noticeable"},
+    {"enviroment", "environment"}, {"embarass", "embarrass"},
+    {"necesary", "necessary"}, {"neccessary", "necessary"}, {"truely", "truly"},
+    {"writting", "writing"}, {"begining", "beginning"}, {"comming", "coming"},
+    {"peice", "piece"},      {"calender", "calendar"}, {"sucess", "success"},
+    {NULL, NULL}
+};
+
+/* ------------------------------------------------------------------ helpers */
+
+static char *xdup_range(const char *s, size_t n) {
+    char *p = malloc(n + 1);
+    if (!p) { perror("malloc"); exit(1); }
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static char *xstrdup(const char *s) { return xdup_range(s, strlen(s)); }
+
+static void to_lower(char *dst, const char *src, size_t size) {
+    size_t i = 0;
+    for (; src[i] && i + 1 < size; i++) dst[i] = (char)tolower((unsigned char)src[i]);
+    dst[i] = '\0';
+}
+
+static const char *lookup(const char *lower) {
+    for (int i = 0; FIXES[i].wrong; i++)
+        if (strcmp(FIXES[i].wrong, lower) == 0) return FIXES[i].right;
+    return NULL;
+}
+
+static int is_all_caps(const char *s) {          /* acronyms like "NASA", "IM" */
+    int alpha = 0;
+    for (; *s; s++) {
+        if (islower((unsigned char)*s)) return 0;
+        if (isupper((unsigned char)*s)) alpha++;
+    }
+    return alpha > 1;
+}
+
+static int in_list(const char *w, const char *const *list) {
+    for (; *list; list++) if (strcmp(w, *list) == 0) return 1;
+    return 0;
+}
+
+static const char *const THIRD[]  = {"he", "she", "it", NULL};
+static const char *const PLURAL[] = {"we", "you", "they", NULL};
+static const char *const MODALS[] = {"could", "should", "would", "must", "might", NULL};
+static const char *const AUX[]    = {"would", "could", "should", "might", "must", "will",
+                                     "can", "may", "shall", "did", "does", "do", "to", NULL};
+static const char *const AN_WORDS[] = {"hour", "honest", "honor", "honour", "heir", NULL};
+static const char *const A_PREFIX[] = {"univ", "unif", "uniq", "unit", "unic", "union",
+                                       "use", "usu", "uti", "uro", "eu", "one", "once",
+                                       "ubiq", NULL};
+
+/* a / an decision based on the sound of the next word */
+static int needs_an(const char *w) {
+    for (const char *const *p = AN_WORDS; *p; p++)
+        if (strncmp(w, *p, strlen(*p)) == 0) return 1;
+    if (!strchr("aeiou", w[0])) return 0;
+    for (const char *const *p = A_PREFIX; *p; p++)
+        if (strncmp(w, *p, strlen(*p)) == 0) return 0;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- tokenizer */
+
+static int is_wc(const char *s, size_t i, size_t n) {
+    if (isalnum((unsigned char)s[i])) return 1;
+    return s[i] == '\'' && i > 0 && i + 1 < n &&
+           isalnum((unsigned char)s[i - 1]) && isalnum((unsigned char)s[i + 1]);
+}
+
+static int tokenize(const char *s, Tok **out) {
+    size_t n = strlen(s), i = 0;
+    Tok *t = malloc((n + 1) * sizeof *t);
+    int cnt = 0;
+    if (!t) { perror("malloc"); exit(1); }
+    while (i < n) {
+        size_t start = i;
+        int w = is_wc(s, i, n);
+        while (i < n && is_wc(s, i, n) == w) i++;
+        t[cnt].s = xdup_range(s + start, i - start);
+        t[cnt].isword = w;
+        cnt++;
+    }
+    *out = t;
+    return cnt;
+}
+
+static char *join(Tok *t, int cnt) {
+    size_t total = 0;
+    for (int i = 0; i < cnt; i++) total += strlen(t[i].s);
+    char *out = malloc(total + 4);
+    if (!out) { perror("malloc"); exit(1); }
+    out[0] = '\0';
+    for (int i = 0; i < cnt; i++) strcat(out, t[i].s);
+    return out;
+}
+
+static void free_tokens(Tok *t, int cnt) {
+    for (int i = 0; i < cnt; i++) free(t[i].s);
+    free(t);
+}
+
+/* index of the previous word if it is separated by exactly one space */
+static int prev_word(Tok *t, int idx, int *sep) {
+    int j = idx - 1;
+    while (j >= 0 && t[j].s[0] == '\0') j--;
+    if (j < 0 || t[j].isword || strcmp(t[j].s, " ") != 0) return -1;
+    if (sep) *sep = j;
+    j--;
+    while (j >= 0 && t[j].s[0] == '\0') j--;
+    return (j >= 0 && t[j].isword) ? j : -1;
+}
+
+static int next_word(Tok *t, int idx, int cnt) {
+    int j = idx + 1;
+    while (j < cnt && t[j].s[0] == '\0') j++;
+    if (j >= cnt || strcmp(t[j].s, " ") != 0) return -1;
+    j++;
+    while (j < cnt && t[j].s[0] == '\0') j++;
+    return (j < cnt && t[j].isword) ? j : -1;
+}
+
+static void set_token(Tok *t, const char *repl, int was_upper) {
+    char buf[MAX_WORD * 2];
+    snprintf(buf, sizeof buf, "%s", repl);
+    if (was_upper && islower((unsigned char)buf[0]))
+        buf[0] = (char)toupper((unsigned char)buf[0]);
+    free(t->s);
+    t->s = xstrdup(buf);
+    g_fixes++;
+}
+
+/* ------------------------------------------------------------- correction passes */
+
+/* "happy.the end" -> sentence break; but not "example.com", "e.g", "3.5" */
+static int looks_like_sentence_break(const char *in, size_t dot) {
+    if (dot < 2 || !isalpha((unsigned char)in[dot - 1]) ||
+        !isalpha((unsigned char)in[dot - 2]))
+        return 0;                                  /* single letter before: e.g. */
+    static const char *const TLDS[] = {"com", "org", "net", "edu", "gov", "io",
+                                       "co", "in", "uk", "us", NULL};
+    const char *after = in + dot + 1;
+    for (const char *const *t = TLDS; *t; t++) {
+        size_t l = strlen(*t);
+        if (strncmp(after, *t, l) == 0 && !isalpha((unsigned char)after[l]))
+            return 0;                              /* looks like a domain name */
+    }
+    return 1;
+}
+
+/* Pass 1: whitespace and punctuation spacing */
+static char *normalize(const char *in) {
+    size_t n = strlen(in), o = 0;
+    char *out = malloc(n * 2 + 4);
+    int pending = 0;
+    if (!out) { perror("malloc"); exit(1); }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (isspace(c)) { pending = 1; continue; }
+        if (pending && o > 0 && !strchr(",.;:!?)", c) && out[o - 1] != '(')
+            out[o++] = ' ';
+        pending = 0;
+        out[o++] = (char)c;
+        if (strchr(",;:!?.", c) && i + 1 < n) {
+            unsigned char nx = (unsigned char)in[i + 1];
+            int need;
+            if (c != '.')            need = isalpha(nx);
+            else if (isupper(nx))    need = 1;
+            else                     need = islower(nx) && looks_like_sentence_break(in, i);
+            if (need) out[o++] = ' ';
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* Pass 2: word-level fixes */
+static void fix_words(Tok *t, int cnt) {
+    for (int idx = 0; idx < cnt; idx++) {
+        if (!t[idx].isword || strlen(t[idx].s) >= MAX_WORD) continue;
+        if (is_all_caps(t[idx].s)) continue;
+
+        char lower[MAX_WORD], tmp[MAX_WORD + 2];
+        to_lower(lower, t[idx].s, sizeof lower);
+
+        /* dictionary: "i", "i'm", misspellings, missing apostrophes */
+        const char *repl = NULL;
+        if (strcmp(lower, "i") == 0) {
+            if (strcmp(t[idx].s, "I") != 0) repl = "I";
+        } else if (lower[0] == 'i' && lower[1] == '\'') {
+            snprintf(tmp, sizeof tmp, "I%s", lower + 1);
+            if (strcmp(tmp, t[idx].s) != 0) repl = tmp;
+        } else {
+            repl = lookup(lower);
+        }
+        if (repl) {
+            set_token(&t[idx], repl, isupper((unsigned char)t[idx].s[0]));
+            to_lower(lower, t[idx].s, sizeof lower);
+        }
+
+        int upper = isupper((unsigned char)t[idx].s[0]);
+
+        /* rules that look at the previous word */
+        int sep = -1, p = prev_word(t, idx, &sep);
+        if (p >= 0) {
+            char plow[MAX_WORD];
+            to_lower(plow, t[p].s, sizeof plow);
+
+            /* repeated word: "the the" (allow "had had", "that that") */
+            if (strcmp(plow, lower) == 0 && isalpha((unsigned char)lower[0]) &&
+                strcmp(lower, "had") != 0 && strcmp(lower, "that") != 0) {
+                free(t[idx].s); t[idx].s = xstrdup(""); t[idx].isword = 0;
+                free(t[sep].s); t[sep].s = xstrdup("");
+                g_fixes++;
+                continue;
+            }
+
+            /* could of -> could have */
+            if (strcmp(lower, "of") == 0 && in_list(plow, MODALS)) {
+                set_token(&t[idx], "have", upper);
+                continue;
+            }
+
+            /* subject-verb agreement (skip after auxiliaries: "would he have") */
+            int pp = prev_word(t, p, NULL);
+            int after_aux = 0;
+            if (pp >= 0) {
+                char pplow[MAX_WORD];
+                to_lower(pplow, t[pp].s, sizeof pplow);
+                after_aux = in_list(pplow, AUX);
+            }
+            int third = in_list(plow, THIRD), plural = in_list(plow, PLURAL);
+            int first = strcmp(plow, "i") == 0;
+            const char *fix = NULL;
+
+            if (plural && strcmp(lower, "was") == 0)            fix = "were";
+            else if (first && strcmp(lower, "is") == 0)         fix = "am";
+            else if (plural && strcmp(lower, "is") == 0)        fix = "are";
+            else if (third && strcmp(lower, "don't") == 0)      fix = "doesn't";
+            else if ((first || plural) && strcmp(lower, "doesn't") == 0) fix = "don't";
+            else if (third && !after_aux && strcmp(lower, "have") == 0)  fix = "has";
+            else if ((first || plural) && strcmp(lower, "has") == 0)     fix = "have";
+            else if (third && !after_aux && strcmp(lower, "do") == 0)    fix = "does";
+
+            if (fix) { set_token(&t[idx], fix, upper); continue; }
+        }
+
+        /* a / an */
+        if (strcmp(lower, "a") == 0 || strcmp(lower, "an") == 0) {
+            int nx = next_word(t, idx, cnt);
+            if (nx >= 0 && isalpha((unsigned char)t[nx].s[0]) &&
+                !is_all_caps(t[nx].s) && strlen(t[nx].s) < MAX_WORD) {
+                char nlow[MAX_WORD];
+                to_lower(nlow, t[nx].s, sizeof nlow);
+                const char *want = needs_an(nlow) ? "an" : "a";
+                if (strcmp(want, lower) != 0) set_token(&t[idx], want, upper);
+            }
+        }
+    }
+}
+
+/* Pass 3: capitalise the first letter of each sentence */
+static void capitalize_sentences(char *s) {
+    int cap = 1;
+    for (size_t i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalpha(c)) {
+            if (cap && islower(c)) { s[i] = (char)toupper(c); g_fixes++; }
+            cap = 0;
+        } else if (isdigit(c)) {
+            cap = 0;
+        } else if (c == '.' || c == '!' || c == '?') {
+            unsigned char nx = (unsigned char)s[i + 1];
+            if (nx == '\0' || isspace(nx) || nx == '"' || nx == '\'' || nx == ')')
+                cap = 1;
+        }
+    }
+}
+
+/* Pass 4: make sure the paragraph ends with proper punctuation */
+static void ensure_ending(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    if (n == 0) return;
+    if (isalnum((unsigned char)s[n - 1])) { s[n] = '.'; s[n + 1] = '\0'; g_fixes++; }
+    else if (strchr(",;:", s[n - 1]))     { s[n - 1] = '.'; g_fixes++; }
+}
+
+static char *correct(const char *input) {
+    char *norm = normalize(input);
+    Tok *toks;
+    int cnt = tokenize(norm, &toks);
+    free(norm);
+
+    fix_words(toks, cnt);
+    char *out = join(toks, cnt);
+    free_tokens(toks, cnt);
+
+    capitalize_sentences(out);
+    ensure_ending(out);
+    return out;
+}
+
+/* ---------------------------------------------------------------------- main */
+
+int main(void) {
+    char input[MAX_TEXT], line[1024];
+    size_t len = 0;
+
+    printf("Enter a paragraph (press Enter on an empty line to finish):\n");
+    while (fgets(line, sizeof line, stdin)) {
+        int blank = line[strspn(line, " \t\r\n")] == '\0';
+        if (blank && len > 0) break;
+        if (blank) continue;
+        size_t l = strlen(line);
+        if (len + l >= sizeof input) {
+            fprintf(stderr, "Input too long; only the first part will be corrected.\n");
+            break;
+        }
+        memcpy(input + len, line, l);
+        len += l;
+    }
+    input[len] = '\0';
+
+    if (len == 0) { printf("No text entered.\n"); return 0; }
+
+    char *result = correct(input);
+    printf("\nCorrected paragraph:\n%s\n\n(%d correction%s applied)\n",
+           result, g_fixes, g_fixes == 1 ? "" : "s");
+    free(result);
+    return 0;
+}
